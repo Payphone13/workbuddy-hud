@@ -19,6 +19,7 @@
       <div class="hd-right">
         <span id="model" class="model off"></span>
         <button id="btn-settings" class="icon" title="设置">
+          <span id="update-dot" class="badge hidden"></span>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"></circle>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.35.42.64.77.78H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
@@ -231,7 +232,20 @@
           <div id="diag-path" class="msg">正在读取…</div>
           <button id="btn-diag-open" class="wide">打开日志文件夹</button>
           <button id="btn-diag-clear" class="wide ghost">清空日志</button>
-          <div class="msg explain">面板出问题时，把文件夹里的 hud.log（外壳）和 service.log（后端）一起发出来即可定位。两份日志都不记录令牌、凭据内容和请求头。</div>
+        </div>
+
+        <div class="grp">
+          <div class="grp-t">更新</div>
+          <label class="chk wide-chk"><input id="set-update-check" type="checkbox" /> 检查新版本</label>
+          <div id="update-msg" class="msg explain">默认关闭</div>
+          <div class="row">
+            <span class="row-l">当前版本</span>
+            <span id="val-update-now" class="row-v">—</span>
+          </div>
+          <div id="update-state" class="msg explain hidden"></div>
+          <button id="btn-update-install" class="wide cta hidden">立即更新</button>
+          <button id="btn-update-check" class="wide">立即检查</button>
+          <button id="btn-update-open" class="wide ghost">打开发布页面</button>
         </div>
 
         <div class="grp">

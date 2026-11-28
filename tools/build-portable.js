@@ -20,6 +20,7 @@
  *   node tools/build-portable.js --from <exe 路径>   指定已经编译好的 exe
  */
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
@@ -30,6 +31,15 @@ const DEFAULT_EXE = path.join(ROOT, "tmp", "tauri-target", "release", "workbuddy
 
 const APP_NAME = "WorkBuddy面板";
 const EXE_NAME = APP_NAME + ".exe";
+
+/**
+ * Release 上固定使用的资产名。
+ * README 里那条一键命令是 releases/latest/download/<这个名字>，
+ * 所以它必须跨版本恒定、不能带版本号 —— 否则 latest 链接每发一版就 404。
+ * 压缩包里第一层目录仍是 "WorkBuddy面板-<版本>-win-x64"，
+ * README 的解压后查找目录用的是 "WorkBuddy面板*"，两边对得上。
+ */
+const RELEASE_ASSET = "workbuddy-hud-win-x64.zip";
 
 /** 跟着 exe 一起发的文件（都在项目根目录） */
 const TOP_FILES = ["使用说明.txt", "卸载.bat"];
@@ -132,6 +142,27 @@ function zip(dir) {
     { stdio: "inherit" }
   );
   console.log("压缩包：" + zipPath + "（" + mb(sizeOf(zipPath)) + "）");
+
+  /**
+   * 再落一份固定名字的副本，专门用来上传。
+   * 带版本号的那个留作归档；上传用这个，README 的一键命令才不会 404。
+   * 多占一份体积（约 1.6 MB）换掉"每次发版手工改名"这个易漏动作，划算。
+   */
+  const releasePath = path.join(ROOT, "dist", RELEASE_ASSET);
+  fs.copyFileSync(zipPath, releasePath);
+  console.log("上传用：" + releasePath);
+
+  /**
+   * 校验文件。面板里的「立即更新」先取这个文件、核 SHA256，对不上就整包丢弃；
+   * 取不到这个文件则**拒绝自动安装**。所以它不是一个可选项 ——
+   * 漏发一次，那一版就只能手动下载。
+   */
+  const sumsPath = path.join(ROOT, "dist", "SHA256SUMS.txt");
+  const hex = crypto.createHash("sha256").update(fs.readFileSync(releasePath)).digest("hex");
+  fs.writeFileSync(sumsPath, hex + "  " + RELEASE_ASSET + "\n", "utf8");
+  console.log("校验文件：" + sumsPath);
+  console.log("   " + hex);
+  console.log("   （Release 要传两个资产：" + RELEASE_ASSET + " 与 SHA256SUMS.txt）");
   return zipPath;
 }
 

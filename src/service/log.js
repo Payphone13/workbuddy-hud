@@ -120,6 +120,7 @@ module.exports = {
   error: (msg) => write("错误", msg),
   credit: (msg) => write("积分", msg),
   net: (msg) => write("网络", msg),
+  approval: (msg) => write("审批", msg),
   mask,
   banner,
 };

@@ -11,7 +11,7 @@
 
 "use strict";
 
-const { classify } = require("../src/service/risk");
+const { classify, classifyAsk } = require("../src/service/risk");
 
 const CWD = "C:/proj/workbuddy-hud";
 
@@ -56,20 +56,57 @@ const CASES = [
   ["读 SSH 私钥（只读不拦）", "Read", { file_path: "C:/Users/demo/.ssh/id_rsa" }, "normal"],
 ];
 
+/**
+ * 审计流水那一路：只有 kind 和一个目标字符串，没有工具名、没有完整参数。
+ * 重点验两件事：① 外层的 cmd / powershell 必须剥掉，否则关机那条永远不触发；
+ * ② 日常命令照旧判 normal —— 这条通路同样怕误报。
+ */
+const ASK_CASES = [
+  ["批量删除", { kind: "bulk", target: "D:\\photos\\dupes" }, "high"],
+  ["cmd /c del /f /q", { kind: "command", target: 'cmd.exe /c del /f /q "D:\\tmp\\*.tmp"' }, "high"],
+  ["cmd /c shutdown（要剥壳）", { kind: "command", target: "cmd.exe /c shutdown /s /t 0" }, "high"],
+  ["powershell Remove-Item -Recurse", { kind: "command", target: "powershell.exe -Command Remove-Item D:\\x -Recurse" }, "high"],
+  ["cmd /c rmdir /s", { kind: "command", target: "cmd.exe /c rmdir /s /q D:\\old" }, "high"],
+  ["cmd /c format D:", { kind: "command", target: "cmd.exe /c format D: /q" }, "high"],
+  ["命令里点到 .ssh", { kind: "command", target: "cmd.exe /c type %USERPROFILE%\\.ssh\\id_rsa > D:\\k.txt" }, "high"],
+  ["写 .ssh 下的文件", { kind: "file", target: "C:\\Users\\demo\\.ssh\\authorized_keys" }, "high"],
+  ["写 Program Files", { kind: "file", target: "C:\\Program Files\\App\\x.ini" }, "high"],
+  /* 读和写必须分开：面板自己读 auth 文件换积分也会弹一次 file-safety，
+     纯读取被判危险就是误报 */
+  ["读 AppData 里的文件", { kind: "file", op: "read", target: "C:\\Users\\demo\\AppData\\Local\\X\\auth\\info" }, "normal"],
+  ["写 AppData 里的文件", { kind: "file", op: "write", target: "C:\\Users\\demo\\AppData\\Local\\X\\auth\\info" }, "high"],
+  ["没标读写时按写处理", { kind: "file", target: "C:\\Users\\demo\\AppData\\Local\\X\\auth\\info" }, "high"],
+  ["cmd /c dir（日常）", { kind: "command", target: "cmd.exe /c dir D:\\photos" }, "normal"],
+  ["普通文件", { kind: "file", target: "D:\\photos\\2019\\IMG_0421.jpg" }, "normal"],
+  ["npm run format（不是格式化磁盘）", { kind: "command", target: "cmd.exe /c npm run format" }, "normal"],
+  ["未知 kind", { kind: "weird", target: "whatever" }, "normal"],
+  ["空对象", {}, "normal"],
+];
+
 let pass = 0;
 let fail = 0;
 
-for (const [name, tool, input, expect, cwd] of CASES) {
-  const r = classify(tool, input, cwd || CWD);
-  const ok = r.level === expect;
-  if (ok) {
+function line(name, got, expect, why) {
+  if (got === expect) {
     pass += 1;
-    console.log("  ✓ " + name.padEnd(28) + " → " + r.level);
+    console.log("  ✓ " + name.padEnd(30) + " → " + got);
   } else {
     fail += 1;
-    console.log("  ✗ " + name.padEnd(28) + " → " + r.level + "（期望 " + expect + "：" + r.why + "）");
+    console.log("  ✗ " + name.padEnd(30) + " → " + got + "（期望 " + expect + "：" + why + "）");
   }
 }
 
-console.log("\n结果：通过 " + pass + " 项，失败 " + fail + " 项，共 " + CASES.length + " 项");
+for (const [name, tool, input, expect, cwd] of CASES) {
+  const r = classify(tool, input, cwd || CWD);
+  line(name, r.level, expect, r.why);
+}
+
+console.log("");
+for (const [name, ask, expect] of ASK_CASES) {
+  const r = classifyAsk(ask);
+  line(name, r.level, expect, r.why || "（没有给出理由）");
+}
+
+const total = CASES.length + ASK_CASES.length;
+console.log("\n结果：通过 " + pass + " 项，失败 " + fail + " 项，共 " + total + " 项");
 process.exit(fail ? 1 : 0);

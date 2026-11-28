@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-hud",
-  "version": "0.6.5",
+  "version": "0.7.0",
   "private": false,
   "license": "MIT",
   "author": "Payphone13",
@@ -16,6 +16,13 @@
     "test:gate": "node tools/test-gate.js",
     "icons": "node tools/make-icons.js",
     "build": "bash tauri/build.sh",
-    "pack": "node tools/build-portable.js --zip"
+    "pack": "node tools/build-portable.js --zip",
+    "test:approval": "node tools/test-approval-watch.js --assert",
+    "test:approval:e2e": "node tools/test-approval-e2e.js",
+    "test:snapshot": "node tools/test-snapshot-ask.js",
+    "test:card": "node tools/test-wait-card.js",
+    "test:update": "node tools/test-update-check.js",
+    "test:install": "node tools/test-update-install.js",
+    "test:update:e2e": "node tools/test-update-e2e.js"
   }
 }

@@ -63,6 +63,8 @@ pub struct Prefs {
     pub credit_sync: bool,
     /// 每日自动领取 100 积分。仅在 credit_sync 开启时生效。
     pub auto_signin: bool,
+    /// 检查新版本（需联网）。默认关闭 —— 关着时后端不发任何请求。
+    pub update_check: bool,
     /// 设置文件的版本号。只用来做一次性迁移，不参与界面逻辑。
     /// 0.6.4 起：< 1 表示还带着旧版本写进去的 manual_height 脏值。
     pub schema_version: i64,
@@ -83,6 +85,7 @@ impl Default for Prefs {
             log_ask: "ask".into(),
             credit_sync: false,
             auto_signin: false,
+            update_check: false,
             // 故意留 0：老 prefs.json 里没有这个字段，serde 会取 Default，
             // 取到 0 才能让 migrate() 认出"这是旧文件"
             schema_version: 0,
@@ -171,6 +174,9 @@ impl Prefs {
         }
         if let Some(v) = patch.get("autoSignin").and_then(|v| v.as_bool()) {
             self.auto_signin = v;
+        }
+        if let Some(v) = patch.get("updateCheck").and_then(|v| v.as_bool()) {
+            self.update_check = v;
         }
     }
 }

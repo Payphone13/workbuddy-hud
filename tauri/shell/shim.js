@@ -119,6 +119,19 @@
       },
     },
 
+    /* 版本提醒里的「打开下载页」。地址写死在外壳里，这里不传参 */
+    openReleases: function () {
+      return invoke("hud_open_releases");
+    },
+
+    /*
+     * 一键更新最后一步：把后端解好的包换上并重启。
+     * 只传一个目录（后端刚解出来的那个），文件名由外壳按固定名认。
+     */
+    updateApply: function (pkg) {
+      return invoke("hud_update_apply", { pkg: String(pkg || "") });
+    },
+
     autoHeight: function (h) {
       return invoke("hud_autoheight", { height: Number(h) || 0 });
     },

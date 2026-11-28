@@ -175,6 +175,23 @@ body {
 .icon svg { display: block; }
 .icon:hover { color: var(--tx); }
 
+/*
+ * 有新版本时在齿轮右上角点一个小点。
+ *
+ * 不做弹窗、不响铃：这不是"要你处理的事"，只是"顺手告诉你一声"。
+ * 放在设置按钮上，是因为下一步动作（看版本、开下载页）本来就在设置里。
+ */
+.icon { position: relative; }
+.badge {
+  position: absolute;
+  top: -1px;
+  right: -2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 /* ---------------- 滚动区 ---------------- */
 
 .scroll {
@@ -796,6 +813,8 @@ body {
 
 .msg { font-size: 10px; line-height: 1.45; color: var(--err); min-height: 13px; margin: 4px 0 2px; }
 .msg.ok { color: var(--ok); }
+/* "有新版本"是消息，不是错误 —— 用强调色，别用 .msg 默认的那个红 */
+.msg.new { color: var(--accent); }
 
 /* 说明文字不是报错：别继承那身错误红 */
 .msg.explain,
@@ -817,6 +836,13 @@ body {
 }
 .wide:hover { border-color: var(--accent); color: var(--tx); }
 .wide.ghost { background: transparent; }
+/* 一键更新是这一屏唯一"会改变程序文件"的动作，给它实心强调色，
+   避免误点；hover 只提亮不换色，保持"同一颗按钮"的观感 */
+.wide.cta { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.wide.cta:hover { color: #fff; border-color: var(--accent); filter: brightness(1.08); }
+.wide.cta:disabled { opacity: .5; filter: none; }
+/* 「立即检查」在开关关着时置灰：点了后端也不查，灰着比一颗"按了没反应"的按钮诚实 */
+.wide:disabled { opacity: .45; cursor: not-allowed; }
 
 .legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .legend li { display: flex; align-items: center; gap: 7px; font-size: 10.5px; }

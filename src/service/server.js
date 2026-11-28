@@ -24,13 +24,52 @@ const { TranscriptReader } = require("./transcript");
 const { readUsage, listSessions } = require("./credit");
 const { hub, gateMode, waitPolicy, waitPolicyKey } = require("./permissions");
 const signin = require("./signin");
+const approvalWatch = require("./approval-watch");
+const updateCheck = require("./update-check");
+const updateInstall = require("./update-install");
+const { classifyAsk } = require("./risk");
 
 const store = new Store();
 const readers = new Map(); // sessionId -> TranscriptReader
 const spoolState = { offset: 0, buffer: "", decoder: new StringDecoder("utf8") };
 
+/**
+ * 给界面看的 update 视图：版本检查的结论 + 一键更新的进度。
+ *
+ * 合成一处，是因为界面只认这一份数据 —— 分开取的话，
+ * "检查说 0.7.1 可用、下载状态还停在上一次的 error"这种错位迟早会出现。
+ */
+function updateView() {
+  return Object.assign({}, updateCheck.get(), { install: updateInstall.get() });
+}
+
 /** 待确认请求变化时推一次快照，让面板立刻出现确认卡 */
 hub.setChangeHandler(() => store.touch());
+
+/**
+ * 审计流水那边"客户端开始问 / 问完了"时推一次快照。
+ *
+ * 除了推送，这里还顺手核一次会话 ID：审计记录里的 sessionId 与钩子事件里的
+ * session_id 理论上同一个，但两边是不同模块写出来的，不保证永远一致。
+ * 对不上的表现是"面板什么都不显示"，前端查不出来，所以第一次见到就记一笔。
+ */
+let askLoggedFor = "";
+function onAskChange(view) {
+  const active = Boolean(view && view.active);
+  const id = active ? String(view.sessionId || "") : "";
+  if (active && askLoggedFor !== id) {
+    askLoggedFor = id;
+    const known = id && store.snapshot().sessions.some((s) => s.id === id);
+    if (!known) {
+      log.warn(
+        "审计流水里的会话 " + (id ? id.slice(0, 16) : "（空）") + " 在面板里没有对应会话 —— " +
+          "这次询问只出现在快照顶层的 clientAsk 里，不会挂到具体某张卡上"
+      );
+    }
+  }
+  if (!active) askLoggedFor = "";
+  store.touch();
+}
 
 /**
  * 快照里附带待确认列表 + 任务列表。
@@ -41,6 +80,20 @@ hub.setChangeHandler(() => store.touch());
  */
 function withPending(snap) {
   const pending = hub.list();
+
+  /**
+   * 把一个会话标成"等你确认"，并把那个会话对象还回去。
+   *
+   * snapshot() 每次都会重建一批新对象，而且 selected 与 sessions[0] 是同一个引用，
+   * 所以在这里改字段既不会污染 Store 内部状态，也会同时作用在"当前选中项"上。
+   * failed 例外：它说的是"这一轮出错了"，不该被一条正在等的请求盖掉。
+   */
+  const markWaiting = (id) => {
+    const s = id ? snap.sessions.find((x) => x.id === id) : null;
+    if (s && s.status !== "failed") s.status = "waiting";
+    return s;
+  };
+
   /**
    * 有请求在等你点的时候，把这个会话的状态直接标成"等你确认"。
    *
@@ -48,15 +101,44 @@ function withPending(snap) {
    * 于是会出现"卡片上有按钮，左上角却还是黄色的在跑"。这里用待确认列表
    * 覆盖一次，让灯和卡片说的是同一件事。
    */
-  if (pending.length) {
-    const waitingIds = new Set(pending.map((p) => p.sessionId).filter(Boolean));
-    for (const s of snap.sessions) {
-      if (waitingIds.has(s.id) && s.status !== "failed") s.status = "waiting";
-    }
+  for (const p of pending) markWaiting(p.sessionId);
+
+  /**
+   * WorkBuddy 本体自己弹的框（file-safety / command-safety）。
+   *
+   * 这类询问发生在 PreToolUse 之后，一个钩子都不发，store 那边看不出任何异样，
+   * 只会显示"在跑"。数据来自审计流水，见 approval-watch.js。
+   *
+   * 只在会话 ID 对得上时挂到那个会话上：面板一次只渲染选中的那个会话，
+   * 挂错地方等于让 A 任务的询问出现在 B 任务的卡片里。
+   * 对不上时仍保留在顶层 clientAsk 里，至少不会丢。
+   */
+  const ask = approvalWatch.getAsk();
+  if (ask.active) {
+    /**
+     * 风险等级在这里算，不在渲染层算：渲染层拿不到 risk.js（那是服务端模块），
+     * 而判定要靠 DANGER_COMMAND / SENSITIVE_PATH 那两张表。算完写进同一个对象，
+     * 前端只管读 level / why，两边的结论就不可能打架。
+     */
+    const judged = classifyAsk(ask);
+    ask.level = judged.level;
+    ask.why = judged.why;
+    const hit = markWaiting(ask.sessionId);
+    if (hit) hit.auditAsk = ask;
   }
 
   return Object.assign(snap, {
     pending,
+    /**
+     * 客户端弹框的当前状态（{active:false} 或带 kind/target/waitedMs 的对象）。
+     * 与上面各会话里的 auditAsk 是同一份数据，顶层这份给"没对上会话"时兜底。
+     */
+    clientAsk: ask,
+    /**
+     * 版本检查的结论。同步读内存，塞进每帧快照不拖慢推送。
+     * 关着开关时永远是 {enabled:false} —— 界面据此显示"未开启"，而不是"已是最新"。
+     */
+    update: updateView(),
     gate: gateMode(),
     gateTimeout: waitPolicyKey(),
     waitHint: waitPolicy().hint,
@@ -357,6 +439,14 @@ const server = http.createServer(async (req, res) => {
         clients: sseClients.size,
         gate: gateMode(),
         pending: hub.list().length,
+    /* 客户端弹框（审计流水推断）是否正在等 —— 排查"面板没反应"时第一眼要看的值 */
+    clientAsk: approvalWatch.getAsk().active,
+    /* 版本检查：只回"开没开 / 有没有新版"，不含任何用户信息 */
+    update: {
+      enabled: updateCheck.get().enabled,
+      hasNew: updateCheck.get().hasNew,
+      install: updateInstall.get().phase,
+    },
       })
     );
     return;
@@ -468,6 +558,68 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url === "/api/update" && req.method === "GET") {
+    if (!local) {
+      sendJson(res, 403, { ok: false, reason: "非本机请求" });
+      return;
+    }
+    sendJson(res, 200, { ok: true, update: updateView() });
+    return;
+  }
+
+  /**
+   * 手动查一次。
+   *
+   * 注意这里**不看请求参数**：开关关着时 update-check 内部会直接返回，
+   * 一个字节都不发出去。让"关闭时不联网"这条承诺只有一个判断点，
+   * 比在路由里也判一次更不容易出现两条路径给出不同结论。
+   */
+  if (url === "/api/update/check" && req.method === "POST") {
+    if (!local) {
+      sendJson(res, 403, { ok: false, reason: "非本机请求" });
+      return;
+    }
+    try {
+      await updateCheck.check();
+      sendJson(res, 200, { ok: true, update: updateView() });
+    } catch (e) {
+      log.warn("手动检查更新异常：" + ((e && e.message) || e));
+      sendJson(res, 200, { ok: false, reason: "检查失败", update: updateView() });
+    }
+    return;
+  }
+
+  /**
+   * 一键更新：开始下载。
+   *
+   * 立刻回 202，不 await —— 下载要几秒，HTTP 层没理由挂着等；进度写进快照，
+   * 界面每半秒看一眼。这样即使用户把设置页关了再打开，进度也还在。
+   */
+  if (url === "/api/update/install" && req.method === "POST") {
+    if (!local) {
+      sendJson(res, 403, { ok: false, reason: "非本机请求" });
+      return;
+    }
+    updateInstall
+      .install()
+      .then(() => store.touch())
+      .catch((e) => log.warn("一键更新异常：" + ((e && e.message) || e)));
+    sendJson(res, 202, { ok: true, update: updateView() });
+    return;
+  }
+
+  /* 用户放弃（下载完但没点安装、或者看到报错后想重来） */
+  if (url === "/api/update/cancel" && req.method === "POST") {
+    if (!local) {
+      sendJson(res, 403, { ok: false, reason: "非本机请求" });
+      return;
+    }
+    updateInstall.cancel();
+    store.touch();
+    sendJson(res, 200, { ok: true, update: updateView() });
+    return;
+  }
+
   serveStatic(req, res);
 });
 
@@ -520,6 +672,23 @@ function start(preferredPort) {
          * 1.5 秒的渲染轮询里，那是拿网络请求去换帧率。
          */
         signin.start(() => store.touch());
+        /**
+         * 审计流水监听：补上"客户端自己弹框"这条钩子覆盖不到的路径。
+         * 放在 signin 之后启动，因为它第一次 tick 就会回看一段历史，
+         * 让面板一开就显示"已经在等"，而不是等用户恰好在启动后点开审批。
+         */
+        approvalWatch.start(onAskChange);
+        /**
+         * 版本检查：默认关闭，开关在 prefs.json 的 updateCheck。
+         * 放在最后启动，且首查延迟 30 秒 —— 启动那几秒要留给"拉起后端、
+         * 读记录、装钩子"，不该拿去等一个可以晚点知道的网络请求。
+         */
+        updateCheck.start(() => store.touch());
+        /**
+         * 一键更新：启动时清掉过期的临时目录，并把上次的"更新完成"写进日志。
+         * 它本身不联网 —— 网络只在用户点了「立即更新」或版本检查那一轮发生。
+         */
+        updateInstall.start(() => store.touch());
         resolve({ port: actual });
       });
     };
@@ -532,6 +701,9 @@ function stop() {
   for (const t of timers) clearInterval(t);
   timers.length = 0;
   signin.stop();
+  approvalWatch.stop();
+  updateCheck.stop();
+  updateInstall.stop();
   // 面板关掉就没人能授权了：按安全侧拒绝，绝不默认放行
   hub.releaseAll("面板已关闭，未获得授权，已拒绝", "deny");
   try {
@@ -548,7 +720,7 @@ function stop() {
   }
 }
 
-module.exports = { start, stop, store, withPending };
+module.exports = { start, stop, store, withPending, onAskChange };
 
 /*
  * 进程级兜底：没接住的异常必须留痕。

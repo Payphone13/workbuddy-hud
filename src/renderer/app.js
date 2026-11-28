@@ -25,6 +25,7 @@ const DEFAULT_PREFS = {
   logAsk: "ask", // ask = 退出前弹一次确认；never = 直接退
   creditSync: false, // 需联网；关着时后端不读凭据、不发任何请求
   autoSignin: false, // 每日自动领取 100 积分，仅在 creditSync 开启时生效
+  updateCheck: false, // 检查新版本（需联网）；关着时后端一次请求都不发
 };
 
 /** 状态 → 文案与解释。颜色在 CSS 里按状态类名绑定。 */
@@ -115,6 +116,15 @@ const el = {
   setCreditSync: $("set-credit-sync"),
   setAutoSignin: $("set-auto-signin"),
   creditMsg: $("credit-msg"),
+
+  setUpdateCheck: $("set-update-check"),
+  updateMsg: $("update-msg"),
+  updateNow: $("val-update-now"),
+  updateState: $("update-state"),
+  btnUpdateCheck: $("btn-update-check"),
+  btnUpdateInstall: $("btn-update-install"),
+  btnUpdateOpen: $("btn-update-open"),
+  updateDot: $("update-dot"),
 
   sheet: $("sheet"),
   sheetClose: $("sheet-close"),
@@ -230,6 +240,7 @@ function applyPrefs(patch) {
   }
   if (typeof patch.creditSync === "boolean") prefs.creditSync = patch.creditSync;
   if (typeof patch.autoSignin === "boolean") prefs.autoSignin = patch.autoSignin;
+  if (typeof patch.updateCheck === "boolean") prefs.updateCheck = patch.updateCheck;
   if (patch.shortcutError !== undefined) shortcutError = patch.shortcutError;
 
   applyPrefsToDom();
@@ -290,6 +301,16 @@ function syncSettingsUI() {
   el.setOnTop.checked = !!prefs.alwaysOnTop;
 
   if (el.setCreditSync) el.setCreditSync.checked = !!prefs.creditSync;
+  if (el.setUpdateCheck) el.setUpdateCheck.checked = !!prefs.updateCheck;
+  if (el.updateMsg) {
+    el.updateMsg.className = "msg explain";
+    /*
+     * 0.7.0 起这里两句话都必须带上"只有你点了才动程序文件"。
+     * 从"只读版本号"改成"会下载并替换"之后，最容易留下的就是这句过时的承诺 ——
+     * 用户据此以为开个开关不会动他的程序，那是实打实的误导。
+     */
+    el.updateMsg.textContent = prefs.updateCheck ? "已开启：每天查一次。" : "默认关闭";
+  }
   if (el.setAutoSignin) {
     el.setAutoSignin.checked = !!prefs.autoSignin;
     // 总开关关着时，"自动领取"没有意义 —— 置灰而不是偷偷生效
@@ -312,6 +333,9 @@ function syncSettingsUI() {
       el.autoMsg.textContent =
         "当前：自适应。显示哪些区块，窗口就有多高；手动拖过一次后会自动切换到手动模式。";
       el.autoMsg.className = "msg explain";
+    }
+    if (el.btnAutoHeight) {
+      el.btnAutoHeight.textContent = prefs.manualHeight ? "恢复自适应高度" : "重新测量高度";
     }
   }
   if (document.activeElement !== el.setGate) el.setGate.value = prefs.gate;
@@ -361,6 +385,7 @@ async function flushSave() {
     logAsk: prefs.logAsk,
     creditSync: !!prefs.creditSync,
     autoSignin: !!prefs.autoSignin,
+    updateCheck: !!prefs.updateCheck,
   };
 
   if (bridge && bridge.prefs && typeof bridge.prefs.set === "function") {
@@ -832,11 +857,14 @@ function renderTaskOnly(t) {
    * 你可能正固定在一条历史任务上看它的细节，而另一个会话在等你点「允许」；
    * 以前这里无条件隐藏，等于让 WorkBuddy 在后台一直干等一个看不见的按钮。
    */
-  if (cached && Array.isArray(cached.pending) && cached.pending.length) {
+  const hasPending = cached && Array.isArray(cached.pending) && cached.pending.length > 0;
+  const hasAudit = Boolean(cached && cached.clientAsk && cached.clientAsk.active);
+  if (hasPending || hasAudit) {
     renderPerm(null, cached, []);
   } else {
     el.perm.classList.add("hidden");
     stopPendingTicker();
+    stopWaitTicker();
     hadPending = false;
     pendingId = null;
   }
@@ -854,6 +882,9 @@ function render(snap) {
 
   // 积分与"看哪个会话"无关，任何分支都要刷一遍
   renderCredit(snap.creditInfo);
+  renderUpdate(snap.update);
+  /* 有新版就在齿轮上点一个蓝点：不弹窗、不响铃，只是别让这条消息只躺在设置里 */
+  if (el.updateDot) el.updateDot.classList.toggle("hidden", !(snap.update && snap.update.hasNew));
 
   // 先决定"看谁"：固定的实时会话 → 固定的老任务 → 服务端选中的会话 → 全空闲
   const picked = pickSession(snap);
@@ -869,10 +900,16 @@ function render(snap) {
     updateModelChip("");
     // 没有任何会话在跑，但可能仍有排队中的确认请求（例如刚切换视图）：
     // 这种情况下卡片必须留着，否则请求只能等超时被拒
-    if (cached && Array.isArray(cached.pending) && cached.pending.length) {
+    const hasPending = cached && Array.isArray(cached.pending) && cached.pending.length > 0;
+    const hasAudit = Boolean(cached && cached.clientAsk && cached.clientAsk.active);
+    if (hasPending || hasAudit) {
       renderPerm(null, cached, []);
     } else {
       el.perm.classList.add("hidden");
+      stopPendingTicker();
+      stopWaitTicker();
+      hadPending = false;
+      pendingId = null;
     }
     /*
      * 这条分支以前直接 return，不重新量高度：
@@ -1123,6 +1160,7 @@ function renderPerm(s, snap, steps) {
   if (!prefs.blocks.perm) {
     el.perm.classList.add("hidden");
     stopPendingTicker();
+    stopWaitTicker();
     pendingId = null;
     hadPending = false;
     return;
@@ -1151,10 +1189,14 @@ function renderPerm(s, snap, steps) {
       }, 60);
     }
     pendingId = p.id;
+    /* 从"提示牌"切回真确认卡：秒表交还给 pendingTicker，按钮拿回来 */
+    stopWaitTicker();
     el.perm.classList.remove("hidden");
     el.perm.classList.toggle("high", p.level === "high");
     el.permTitle.textContent = p.headline || "WorkBuddy 想执行一步操作";
     el.permRisk.classList.toggle("hidden", p.level !== "high");
+    /* 提示牌会把判定理由挂在悬停上，切回真确认卡时要换成这一条，否则显示上一条的旧理由 */
+    el.permRisk.title = p.level === "high" ? p.why || "" : "";
     el.permText.textContent = p.action + (p.why ? "：" + p.why : "");
     el.permTarget.textContent = p.target || "";
     el.permTarget.classList.toggle("hidden", !p.target);
@@ -1164,6 +1206,8 @@ function renderPerm(s, snap, steps) {
     }
 
     el.permActions.classList.remove("hidden");
+    el.allow.classList.remove("hidden");
+    el.deny.classList.remove("hidden");
     el.allow.disabled = decideBusy;
     el.deny.disabled = decideBusy;
 
@@ -1189,53 +1233,204 @@ function renderPerm(s, snap, steps) {
   stopPendingTicker();
 
   /**
-   * WorkBuddy 本体正在它自己的窗口里问。
-   * 面板这边没有可点的东西 —— 硬摆两个按钮只会让你点了没反应。
-   * 所以这张卡的全部作用就是：说清"去哪点"，并且响一声、弹个气泡。
+   * 到这里说明：面板上没有可点的请求。但"没得点"不等于"没事"，
+   * WorkBuddy 可能正在它自己的窗口里等。三个来源，按信息量从多到少：
+   *
+   *   s.auditAsk   审计流水推出来的（file-safety / command-safety / bulk-delete），
+   *                带 kind 和具体目标 —— 0.7.0 新增的那条路
+   *   s.clientAsk  钩子里的 Notification / permission_prompt，只有工具名
+   *   status       什么数据都没有，只知道它标了 waiting
+   *
+   * 都没有会话时（s 为 null）用快照顶层那份兜底：审计里的 sessionId 对不上
+   * 任何一个会话属于异常情况，但既然知道有人在等，就不该一个字都不说。
    */
   const ca = s && s.clientAsk;
-  if (ca) {
+  const aa =
+    (s && s.auditAsk) ||
+    (!s && snap && snap.clientAsk && snap.clientAsk.active ? snap.clientAsk : null);
+
+  if (aa || ca || (s && s.status === "waiting")) {
+    renderWaitCard(s, steps, aa, ca);
+    return;
+  }
+
+  stopWaitTicker();
+  el.perm.classList.add("hidden");
+}
+
+/* ---------------- "它在窗口里等"的提示牌 ---------------- */
+
+/**
+ * 三种"没有按钮"的卡片共用一块秒表。
+ *
+ * 必须自己走秒：面板只在快照变化时重画，而"等审批"期间恰恰什么都不发生 ——
+ * 靠快照驱动的数字会停在那儿，看起来像面板卡死了。
+ * 秒表挂在 perm-left 上（和真确认卡的"已等待 X"同一位置），
+ * 所以按钮要藏起来、这一行要留着。
+ */
+let waitTimer = null;
+let waitKey = "";
+
+function stopWaitTicker() {
+  if (waitTimer) {
+    clearInterval(waitTimer);
+    waitTimer = null;
+  }
+  waitKey = "";
+  if (el.permLeft) el.permLeft.textContent = "";
+}
+
+function startWaitTicker(since, key) {
+  if (waitTimer && waitKey === key) return;
+  stopWaitTicker();
+  waitKey = key;
+  const tick = () => {
+    if (!el.permLeft) return;
+    el.permLeft.textContent = "已等 " + fmtWait(Math.max(0, (Date.now() - since) / 1000));
+  };
+  tick();
+  waitTimer = setInterval(tick, 1000);
+}
+
+/** 审计流水的三类事件各有各的说法，措辞不能混着用 */
+const ASK_TITLE = {
+  file: "它在窗口里要动一个文件",
+  fileread: "它在窗口里要读一个文件",
+  command: "它在窗口里要跑一条命令",
+  bulk: "它在窗口里要批量删除",
+  other: "它在窗口里等你点头",
+};
+const ASK_LEAD = {
+  file: "名字摆在下面，看清是不是你要它改的那个：",
+  fileread: "读的是下面这个文件，看看是不是你允许它看的：",
+  command: "命令原样摆在下面，看完再去窗口点：",
+  bulk: "这一批动了多个文件，起头那个摆在下面：",
+  other: "它在自己的窗口里问你要不要执行这一步：",
+};
+
+/**
+ * 一次询问只喊一次。
+ * 卡片每次快照都会重画（1.5 秒一次），不设去重就会一直响。
+ */
+let lastWaitAlert = "";
+
+function alertWaitAsk(s, aa) {
+  const key = (s ? s.id : "-") + ":" + aa.since;
+  if (key === lastWaitAlert) return;
+  lastWaitAlert = key;
+
+  const what =
+    aa.kind === "command"
+      ? "有一条命令要执行"
+      : aa.kind === "bulk"
+        ? "要批量删除文件"
+        : aa.kind === "file"
+          ? aa.op === "read"
+            ? "要读取一个文件"
+            : "要改动一个文件"
+          : "有一步操作要执行";
+
+  const played = beep();
+  if (bridge && typeof bridge.alert === "function") {
+    bridge.alert({
+      title: "WorkBuddy 在等你点头",
+      body: "它" + what + "，请在 WorkBuddy 窗口点「仍要执行」或「拦截」。",
+      soundPlayed: played,
+    });
+  }
+}
+
+function renderWaitCard(s, steps, aa, ca) {
+  /**
+   * 起点：审计那条最准（记录里带 timestamp），其次是钩子里的提问时刻，
+   * 最后兜底用会话最后更新时间 —— 那只是"大概在那之后"，所以第三种不显示秒表。
+   */
+  const since = aa
+    ? Number(aa.since) || Date.now() - Number(aa.waitedMs || 0)
+    : ca
+      ? Number(ca.at) || Date.now() - Number(ca.waitedMs || 0)
+      : 0;
+  const key = (s ? s.id : "-") + ":" + (since || "status");
+
+  /* 换成另一次询问才展开并滚过去：每次重画都强行展开，你手动收起也收不住 */
+  if (waitKey !== key) {
     if (el.app.classList.contains("folded") && bridge && typeof bridge.fold === "function") {
       bridge.fold(false);
     }
+    setTimeout(() => {
+      try {
+        el.perm.scrollIntoView({ block: "nearest" });
+      } catch (_) {
+        /* 老内核不支持，忽略 */
+      }
+    }, 60);
+  }
 
-    el.perm.classList.remove("hidden");
-    el.perm.classList.remove("high");
+  el.perm.classList.remove("hidden");
+  el.permRisk.classList.add("hidden");
+
+  /**
+   * 红色标记由服务端判（risk.js 的两张表），渲染层只读结论。
+   * bulk 作为兜底：万一快照来自没有这条判定的旧服务，批量删除也不该是白的。
+   */
+  const risky = Boolean(aa && (aa.level === "high" || aa.kind === "bulk"));
+  el.perm.classList.toggle("high", risky);
+  el.permRisk.classList.toggle("hidden", !risky);
+  el.permRisk.title = risky && aa && aa.why ? aa.why : "";
+
+  if (aa) {
+    /* 读和写要分开说：把"读一个文件"说成"要动一个文件"，读的人会以为面板搞错了 */
+    const kind = aa.kind === "file" && aa.op === "read" ? "fileread" : ASK_TITLE[aa.kind] ? aa.kind : "other";
+    el.permTitle.textContent = ASK_TITLE[kind];
+    /* 危险的先说要紧的，再交代"东西在下面" —— 顺序反了，人往往只看第一句 */
+    el.permText.textContent =
+      (risky && aa.why ? "这步有风险：" + aa.why + "。" : "") + ASK_LEAD[kind];
+    /* 目标要能看见也能复制：命令尤其需要拿去搜一下再决定 */
+    el.permTarget.textContent = aa.target || "";
+    el.permTarget.classList.toggle("hidden", !aa.target);
+    if (el.permCopy) {
+      el.permCopy.classList.toggle("hidden", !aa.target);
+      el.permCopy.textContent = "复制";
+    }
+    el.permActions.classList.remove("hidden");
+    el.allow.classList.add("hidden");
+    el.deny.classList.add("hidden");
+    el.permNote.textContent =
+      "面板上没有按钮：这一问发生在权限钩子之后，请求到不了这里。" +
+      "请到 WorkBuddy 窗口点「仍要执行」或「拦截」，答完这张卡会自己消失。";
+    startWaitTicker(since, key);
+    alertWaitAsk(s, aa);
+    return;
+  }
+
+  if (ca) {
     el.permTitle.textContent = "WorkBuddy 在等你点头";
-    el.permRisk.classList.add("hidden");
     el.permText.textContent = ca.tool
       ? "它要使用 " + ca.tool + "，这一问发生在面板之前，所以面板上没有按钮可点。"
       : "它在自己的窗口里问你要不要执行下一步，这一问面板接不到。";
     el.permTarget.classList.add("hidden");
     if (el.permCopy) el.permCopy.classList.add("hidden");
-    el.permActions.classList.add("hidden");
-    el.permNote.textContent =
-      "请到 WorkBuddy 窗口点「仍要执行」或「拦截」。你答完这张卡会自己消失。" +
-      (ca.waitedMs > 5000 ? "（已等 " + fmtWait(ca.waitedMs / 1000) + "）" : "");
-
+    el.permActions.classList.remove("hidden");
+    el.allow.classList.add("hidden");
+    el.deny.classList.add("hidden");
+    el.permNote.textContent = "请到 WorkBuddy 窗口点「仍要执行」或「拦截」。你答完这张卡会自己消失。";
+    startWaitTicker(since, key);
     alertClientAsk(s, ca);
     return;
   }
 
-  if (s && s.status === "waiting") {
-    // 没有可点的请求：说明 WorkBuddy 是在它自己的窗口里等
-    const last = steps && steps.length ? steps[steps.length - 1] : null;
-    el.perm.classList.remove("hidden");
-    el.perm.classList.remove("high");
-    el.permTitle.textContent = "WorkBuddy 在等你回应";
-    el.permRisk.classList.add("hidden");
-    el.permText.textContent = last
-      ? "这一步：" + last.name + (last.detail ? " · " + last.detail : "")
-      : "请到 WorkBuddy 窗口里回答。";
-    el.permTarget.classList.add("hidden");
-    if (el.permCopy) el.permCopy.classList.add("hidden");
-    // 没有可点的事，就别摆两个按钮在那儿 —— 点了没反应，只会以为程序坏了
-    el.permActions.classList.add("hidden");
-    el.permNote.textContent = "这里没有需要你点的东西，请到 WorkBuddy 窗口处理。";
-    return;
-  }
-
-  el.perm.classList.add("hidden");
+  /* 只剩 status=waiting：连"它在问什么"都不知道，就别装作知道 */
+  const last = steps && steps.length ? steps[steps.length - 1] : null;
+  el.permTitle.textContent = "WorkBuddy 在等你回应";
+  el.permText.textContent = last
+    ? "这一步：" + last.name + (last.detail ? " · " + last.detail : "")
+    : "请到 WorkBuddy 窗口里回答。";
+  el.permTarget.classList.add("hidden");
+  if (el.permCopy) el.permCopy.classList.add("hidden");
+  /* 这一种不知道从什么时候开始等，秒表会给出一个假数字，不如不给 */
+  stopWaitTicker();
+  el.permActions.classList.add("hidden");
+  el.permNote.textContent = "这里没有需要你点的东西，请到 WorkBuddy 窗口处理。";
 }
 
 function renderGateHint() {
@@ -1510,6 +1705,213 @@ function fmtCount(n) {
 let creditBusy = false;
 /** 当前是否允许点那一格补领（由 renderCredit 决定，点击处只读这个） */
 let creditCanClaim = false;
+
+/**
+ * 线上版本是否比本地旧。
+ *
+ * 不能直接比字符串：那样 0.7.10 会被判成小于 0.7.9。
+ * 只用来决定显示"已是最新"还是"这一版还没发布"。
+ */
+function versionLess(a, b) {
+  const seg = (v) =>
+    String(v || "")
+      .replace(/^v/i, "")
+      .split(".")
+      .map((n) => parseInt(n, 10) || 0);
+  const x = seg(a);
+  const y = seg(b);
+  for (let i = 0; i < 3; i++) {
+    const p = x[i] || 0;
+    const q = y[i] || 0;
+    if (p !== q) return p < q;
+  }
+  return false;
+}
+
+/**
+ * 版本检查 + 一键更新那一格。
+ *
+ * 文案只在"有话说"时出现，其余一律留白：
+ *   开关关着 —— 上面那行已经写着「默认关闭」，这里不重复
+ *   查过一场 —— 已是最新 / 线上比本地旧 / 这次没查到，三种说法不同
+ *
+ * 一键更新的流程横跨三层，界面只负责"看着"：
+ *   点按钮 → 后端下载（进度写进快照）→ 阶段变 ready → 交给外壳换文件并重启。
+ * 所以这里要做两件事：按 install.phase 换文案，以及在 ready 那一刻只调一次外壳命令。
+ */
+let lastUpdateText = "";
+/** 已经叫过外壳了：快照每 1.5 秒来一次，不挡住会重复 invoke */
+let updateApplying = false;
+/** 下载期间的快轮询。1.5 秒一帧看 1.6 MB 的下载太糙，这里 0.4 秒 */
+let updatePoll = null;
+
+function mbText(n) {
+  const v = Number(n) || 0;
+  if (!v) return "";
+  return (v / 1024 / 1024).toFixed(1) + " MB";
+}
+
+/** 阶段 → 按钮文案。返回 null 表示这颗按钮不该出现 */
+function installLabel(u, ins) {
+  if (!u || !u.enabled || !u.hasNew) return null;
+  switch (ins.phase) {
+    case "downloading":
+      return ins.total ? "下载中 " + ins.pct + "%" : "下载中…";
+    case "verifying":
+      return "核对文件…";
+    case "extracting":
+      return "解包中…";
+    case "ready":
+      return "正在安装并重启…";
+    default:
+      return "立即更新到 v" + (u.latest || "");
+  }
+}
+
+function renderUpdate(u) {
+  if (el.updateNow) {
+    const cur = (u && u.current) || "";
+    el.updateNow.textContent = cur ? "v" + cur : "—";
+  }
+  if (!el.updateState) return;
+
+  const ins = (u && u.install) || { phase: "idle", pct: 0, bytes: 0, total: 0 };
+
+  /*
+   * 「立即检查」跟着开关走：关着时后端直接回 enabled:false，点了既没有请求也没有
+   * 任何文案变化，只剩"按钮像坏的"。置灰比留一颗点了没反应的按钮诚实。
+   */
+  if (el.btnUpdateCheck) el.btnUpdateCheck.disabled = !(u && u.enabled);
+
+  /* 按钮：只在"开着检查 + 真有新版"时出现；下载中各阶段锁住，防连点 */
+  if (el.btnUpdateInstall) {
+    const label = installLabel(u, ins);
+    if (label === null) {
+      el.btnUpdateInstall.classList.add("hidden");
+    } else {
+      el.btnUpdateInstall.classList.remove("hidden");
+      el.btnUpdateInstall.textContent = label;
+      const busyPhase = ins.phase === "downloading" || ins.phase === "verifying" || ins.phase === "extracting" || ins.phase === "ready";
+      el.btnUpdateInstall.disabled = busyPhase;
+    }
+  }
+
+  let text;
+  /*
+   * 颜色跟着状态走，不能都用默认的 `.msg` ——
+   * 那个类默认是错误红（给表单校验用的），拿来显示"有新版本"会吓人一跳。
+   */
+  let cls = "msg explain";
+  if (!u || !u.enabled) {
+    /* 开关关着时上面那行已经写着「默认关闭」，这里再说一遍只是噪音 */
+    text = "";
+  } else if (ins.phase === "downloading") {
+    text =
+      "正在下载 v" + ins.version + "…" +
+      (ins.total ? " " + ins.pct + "%（" + mbText(ins.bytes) + " / " + mbText(ins.total) + "）" : "");
+    cls = "msg new";
+  } else if (ins.phase === "verifying") {
+    text = "下载完了，正在核对 SHA256…";
+    cls = "msg new";
+  } else if (ins.phase === "extracting") {
+    text = "校验通过，正在解包并检查里面的程序…";
+    cls = "msg new";
+  } else if (ins.phase === "ready") {
+    text = "已就绪，正在替换程序并重启。面板会自己关掉再打开，这期间的记录不会丢。";
+    cls = "msg new";
+  } else if (ins.phase === "error") {
+    text = "更新没做成：" + ins.error + " 可以再点一次按钮重试，或点「打开发布页面」手动下载。";
+    cls = "msg";
+  } else if (u.checking) {
+    text = "正在检查…";
+  } else if (u.error) {
+    text = "这次没查到：" + u.error;
+    cls = "msg";
+  } else if (u.hasNew) {
+    /* 按钮上已经写着版本号了，这里只补一句"点了会发生什么"，不复述按钮 */
+    text = "有新版本 v" + u.latest + "。点按钮它自己下载、核对、替换并重启，不用退出或解压。";
+    cls = "msg new";
+  } else if (u.latest && versionLess(u.latest, u.current)) {
+    /*
+     * 线上比本地旧：这一版的包还没发到 GitHub。
+     * 不说清的话，用户只会看到「已是最新（v0.6.5）」而自己手上是 0.7.0，
+     * 然后以为检查坏了。
+     */
+    text = "线上最新只到 v" + u.latest + "，比你手上这版旧 —— 说明这一版还没发布到 GitHub。";
+  } else if (u.latest) {
+    text = "已是最新（v" + u.latest + "）" + (u.checkedAt ? "，" + timeAgo(u.checkedAt) + "查过。" : "。");
+  } else {
+    text = "";
+  }
+
+  /*
+   * 快照每 1.5 秒来一次，同一个字符串不必重复写 DOM。
+   *
+   * 判据里带上 DOM 的实际内容，而不是只比 lastUpdateText：这段文案有两处是
+   * 直接写 textContent 的（浏览器预览的提示、替换失败的原因），那些路径不经过
+   * 这里的缓存。只比缓存的话，它们留下的字会在"该留白"时赖着不走。
+   */
+  if (text !== lastUpdateText || el.updateState.textContent !== text) {
+    lastUpdateText = text;
+    el.updateState.textContent = text;
+    el.updateState.className = cls;
+  }
+  /* 没话可说时整行收起来，不在「当前版本」和第一颗按钮之间留一条空缝 */
+  el.updateState.classList.toggle("hidden", !text);
+
+  if (ins.phase === "ready") applyUpdate(ins);
+}
+
+/**
+ * 阶段一到 ready 就把活交给外壳：换文件 + 重启都在 Rust 那边。
+ *
+ * 只在 ready 时调一次（updateApplying 闸住）：快照是 1.5 秒一帧，
+ * 不挡的话一秒钟能 invoke 三次，而第一次成功后进程就该没了。
+ */
+function applyUpdate(ins) {
+  if (updateApplying) return;
+  if (!bridge || typeof bridge.updateApply !== "function") {
+    /* 浏览器预览里没有外壳，不能假装装好了 */
+    if (el.updateState) {
+      el.updateState.textContent = "已就绪。但当前是浏览器预览，不能替换程序，请在面板里操作。";
+      el.updateState.className = "msg";
+    }
+    return;
+  }
+  if (!ins.pkg) return;
+  updateApplying = true;
+  bridge.updateApply(ins.pkg).catch((e) => {
+    /* 外壳拒绝（目录不可写、文件被占用等）：把闸放回去，让用户能重试 */
+    updateApplying = false;
+    const why = String((e && e.message) || e).replace(/^Error:\s*/, "");
+    if (el.updateState) {
+      el.updateState.textContent = "替换失败：" + why + " 可以点「打开发布页面」手动下载。";
+      el.updateState.className = "msg";
+    }
+    /* 让后端把临时目录和 ready 状态收掉，下次点按钮重新走一遍 */
+    postLocal("/api/update/cancel");
+  });
+}
+
+/** 下载开始后拉一个快轮询，阶段稳定（ready/error/idle）就停 */
+function startUpdatePoll() {
+  if (updatePoll) return;
+  updatePoll = setInterval(async () => {
+    let r = null;
+    try {
+      r = await (await fetch("/api/update")).json();
+    } catch (_) {
+      return;
+    }
+    if (!r || !r.update) return;
+    renderUpdate(r.update);
+    const ph = r.update.install && r.update.install.phase;
+    if (ph === "ready" || ph === "error" || ph === "idle") {
+      clearInterval(updatePoll);
+      updatePoll = null;
+    }
+  }, 400);
+}
 
 function renderCredit(info) {
   if (!el.blkCredit || !el.creditLeft) return;
@@ -1906,13 +2308,77 @@ if (el.setAutoSignin) {
   });
 }
 
+/*
+ * 版本检查的开关。
+ * 顺序同积分：先 saveNow 把开关写进 prefs.json，再请求 —— 反过来的话后端读到的
+ * 还是旧的 false，会直接回"未开启"，看起来像"点了没反应"。
+ */
+if (el.setUpdateCheck) {
+  el.setUpdateCheck.addEventListener("change", async () => {
+    prefs.updateCheck = el.setUpdateCheck.checked;
+    syncSettingsUI();
+    await saveNow();
+    if (!prefs.updateCheck) {
+      // 关掉后立刻把结论清空，并通知后端重置内存状态（不会发任何网络请求），
+      // 避免 1.5 秒后的下一帧快照把旧的"有新版本"刷回来
+      renderUpdate({ enabled: false });
+      if (el.updateDot) el.updateDot.classList.add("hidden");
+      await postLocal("/api/update/check");
+      return;
+    }
+    const r = await postLocal("/api/update/check");
+    if (r && r.update) renderUpdate(r.update);
+  });
+}
+
+if (el.btnUpdateCheck) {
+  el.btnUpdateCheck.addEventListener("click", async () => {
+    el.btnUpdateCheck.disabled = true;
+    renderUpdate({ enabled: true, checking: true });
+    try {
+      const r = await postLocal("/api/update/check");
+      if (r && r.update) renderUpdate(r.update);
+    } finally {
+      el.btnUpdateCheck.disabled = false;
+    }
+  });
+}
+
+if (el.btnUpdateInstall) {
+  el.btnUpdateInstall.addEventListener("click", async () => {
+    if (el.btnUpdateInstall.disabled) return;
+    updateApplying = false;
+    el.btnUpdateInstall.disabled = true;
+    el.btnUpdateInstall.textContent = "准备中…";
+    const r = await postLocal("/api/update/install");
+    if (r && r.update) renderUpdate(r.update);
+    startUpdatePoll();
+  });
+}
+
+if (el.btnUpdateOpen) {
+  el.btnUpdateOpen.addEventListener("click", () => {
+    /* 地址写死在外壳里，这里只负责触发 */
+    if (bridge && typeof bridge.openReleases === "function") bridge.openReleases();
+  });
+}
+
 // 置顶
 el.setOnTop.addEventListener("change", () => {
   prefs.alwaysOnTop = el.setOnTop.checked;
   queueSave();
 });
 
-// 恢复自适应高度
+/*
+ * 恢复自适应高度。
+ *
+ * 这颗按钮原来做完两件事就结束了：把 manualHeight 设回 false、scheduleMeasure()。
+ * 但设置浮层开着时，页面和外壳两层都刻意不量高度（一量就会把浮层切掉），
+ * 所以点什么都不会动 —— 而唯一那句"已恢复"被写进了快捷键那一组的 #key-msg，
+ * 缩在浮层顶部，用户根本看不到。结果就是"点了没用"。
+ *
+ * 现在改成：先把设置收起来，再补一次测量。窗口当场收缩，看得见才算数。
+ */
 el.btnAutoHeight.addEventListener("click", async () => {
   prefs.manualHeight = false;
   lastSentHeight = 0;
@@ -1924,8 +2390,13 @@ el.btnAutoHeight.addEventListener("click", async () => {
       /* ignore */
     }
   }
-  scheduleMeasure();
-  setMsg("已恢复：窗口高度会跟随内容自动变化", true);
+  closeSheet();
+  /* 收起浮层时外壳会先把高度还原成"开设置前"那个值，可能盖掉上面这次测量，
+     所以过一拍再量一次，让窗口真的落在内容高度上 */
+  setTimeout(() => {
+    lastSentHeight = 0;
+    scheduleMeasure();
+  }, 260);
 });
 
 // 恢复默认

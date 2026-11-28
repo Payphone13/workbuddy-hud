@@ -35,6 +35,14 @@ const BACKEND: &[(&str, &[u8])] = &[
     ("permissions.js", include_bytes!("../../src/service/permissions.js")),
     ("risk.js", include_bytes!("../../src/service/risk.js")),
     ("signin.js", include_bytes!("../../src/service/signin.js")),
+    // 0.7.0：客户端自己弹的审批框只看得到审计流水，这一支由 server.js 直接 require。
+    // 漏登记的表现是"面板能起来但整轮状态全空"——Node 报 MODULE_NOT_FOUND 后退出。
+    ("approval-watch.js", include_bytes!("../../src/service/approval-watch.js")),
+    // 0.7.0：版本检查（只读 releases/latest，不下载也不替换）。
+    ("update-check.js", include_bytes!("../../src/service/update-check.js")),
+    // 0.7.0：一键更新（下载 / 核 SHA256 / 解包）。只进临时目录，
+    // 替换 exe 和重启由本文件里的 hud_update_apply 负责。
+    ("update-install.js", include_bytes!("../../src/service/update-install.js")),
     // 解密助手不是被 require 进来的模块，而是 spawn 时用 -e 传给客户端的源码。
     // 它必须跟着后端一起落到 runtime 目录，否则打包成 exe 后读不到。
     ("auth-helper.js", include_bytes!("../../src/service/auth-helper.js")),
@@ -111,6 +119,8 @@ fn main() {
             hud_diag_info,
             hud_diag_open,
             hud_diag_clear,
+            hud_open_releases,
+            hud_update_apply,
             hud_autoheight,
             hud_sheet,
             hud_alert,
@@ -140,6 +150,12 @@ fn main() {
                     .unwrap_or_else(|_| "（取不到）".into())
             ));
             log(&format!("日志 = {}", logger::dir_string()));
+            if let Some(bak) = old_copy_path() {
+                log(&format!(
+                    "更新：发现上一版的回退副本 {}（确认新版正常后，退出时会自动清理）",
+                    bak.display()
+                ));
+            }
             if let Ok(Some(m)) = app.primary_monitor() {
                 log(&format!("显示器缩放 = {:.3}", m.scale_factor()));
             }
@@ -190,6 +206,13 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 log("退出");
                 stop_backend(app);
+                /* 正常运行到这里 = 新版已经跑起来了，回退副本可以清了。
+                   崩在启动阶段则走不到这里，.old 会留下来供手动回退。 */
+                if let Some(bak) = old_copy_path() {
+                    if std::fs::remove_file(&bak).is_ok() {
+                        log(&format!("更新：已清理回退副本 {}", bak.display()));
+                    }
+                }
             }
         });
 }
@@ -1277,6 +1300,207 @@ fn hud_diag_clear() -> serde_json::Value {
     serde_json::json!({ "ok": ok })
 }
 
+/// 打开下载页（版本提醒里那个按钮）。
+///
+/// 刻意**不接受参数**：地址写死在这个函数体里，页面那边就没有"随便打开一个网址"
+/// 的能力。一旦参数化，任何一个能执行脚本的注入点都能把用户送到任意地址 ——
+/// 这个能力只值一个常量，不值得换成一个可变量。
+#[tauri::command]
+fn hud_open_releases() -> bool {
+    Command::new("explorer")
+        .arg("https://github.com/Payphone13/workbuddy-hud/releases/latest")
+        .spawn()
+        .is_ok()
+}
+
+/* ---------------- 一键更新：换文件 + 重启（0.7.0） ---------------- */
+
+/// 上一版留下的回退副本：`<exe 名>.old`。
+///
+/// 换文件那一刻先把旧的改名成它，新 exe 起来之后**不马上删** ——
+/// 万一新版起不来，用户把名字改回去就能用。真正的清理发生在正常退出时。
+fn old_copy_path() -> Option<std::path::PathBuf> {
+    let cur = std::env::current_exe().ok()?;
+    let name = cur.file_name()?.to_string_lossy().into_owned();
+    let bak = cur.with_file_name(format!("{name}.old"));
+    if bak.is_file() {
+        Some(bak)
+    } else {
+        None
+    }
+}
+
+/// 起一个等 PID 的批处理，等本进程退出后再拉起新 exe。
+///
+/// 为什么不在这里直接 `Command::new(exe).spawn()`：single-instance 插件靠
+/// 互斥量判重，新进程若在旧进程没死透时启动，会立刻自己退出、只把旧窗口翻出来 ——
+/// 用户看到的就是"点了更新，什么都没发生"。必须等旧 PID 消失。
+///
+/// 批处理文件内容全是 ASCII，路径通过**命令行参数**传进去：cmd 读 .cmd 文件时
+/// 按控制台代码页解码，往文件里写中文路径会变乱码；命令行参数走的是 Unicode，
+/// 中文用户名、中文 exe 名都不会出问题。
+fn spawn_restart(exe: &std::path::Path) -> std::io::Result<()> {
+    let bat = std::env::temp_dir().join(format!("hud-restart-{}.cmd", std::process::id()));
+    let body = "@echo off\r\n\
+setlocal\r\n\
+set /a N=0\r\n\
+:wait\r\n\
+tasklist /FI \"PID eq %~2\" /FO CSV /NH 2>nul | find /i \".exe\" >nul\r\n\
+if errorlevel 1 goto launch\r\n\
+set /a N+=1\r\n\
+if %N% geq 120 goto launch\r\n\
+ping -n 2 127.0.0.1 >nul\r\n\
+goto wait\r\n\
+:launch\r\n\
+ping -n 2 127.0.0.1 >nul\r\n\
+cd /d \"%~dp1\"\r\n\
+start \"\" \"%~1\"\r\n\
+(goto) 2>nul & del /f /q \"%~f0\"\r\n";
+    std::fs::write(&bat, body)?;
+
+    /* 外层多包一层引号：cmd /c 的第一条命令带引号时的经典写法 */
+    let line = format!(
+        "/c \"\"{}\" \"{}\" {}\"",
+        bat.display(),
+        exe.display(),
+        std::process::id()
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd.exe")
+            .raw_arg(line)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：别闪黑框
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    }
+    Ok(())
+}
+
+/// 把 `cur` 换成 `new_exe`，旧文件改名为 `<名字>.old`。
+///
+/// 单独拆出来是为了能测：这段是全流程里唯一会动用户程序目录的代码，
+/// 又最容易因为"文件被占用 / 目录只读"走到奇怪的状态。拆开之后不需要
+/// 拉起整个窗口就能用 cargo test 回放三种情况（成功 / 回滚 / 覆盖旧副本）。
+///
+/// 顺序不能反：运行中的 exe 允许改名，但不允许覆盖，所以必须**先改名再落新文件**。
+/// 落新文件失败时把名字改回去 —— 宁可这次更新失败，也不能留一个空目录。
+fn swap_exe(cur: &std::path::Path, new_exe: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let dir = cur.parent().ok_or("当前 exe 没有上级目录")?;
+    let name = cur.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let bak = dir.join(format!("{name}.old"));
+
+    let _ = std::fs::remove_file(&bak); // 上一轮的回退副本，先腾地方
+    std::fs::rename(cur, &bak)
+        .map_err(|e| format!("改不了名（{e}）。当前目录可能不可写，请手动下载新版本覆盖"))?;
+    if let Err(e) = std::fs::copy(new_exe, cur) {
+        let _ = std::fs::rename(&bak, cur); // 回滚
+        return Err(format!("放入新文件失败（{e}），已恢复原程序"));
+    }
+    Ok(bak)
+}
+
+/// 把临时目录里解好的包换上，然后重启。
+///
+/// 输入只有一句：`pkg` —— 后端解包后的目录（%TEMP% 下）。文件类型全部在这里
+/// 按固定名认（app.exe / readme.txt / uninstall.bat），不信任后端传来的任何
+/// 文件名，也不信任 zip 里的目录结构。
+///
+/// 为什么替换放在外壳而不是后端：
+///   * 只有外壳知道自己的 exe 真实路径（用户可能改过名、放在任意目录）；
+///   * 只有外壳能干净地退出（还要顺手把 node 子进程收掉）。
+///
+/// Windows 的硬约束：运行中的 exe **不能覆盖，但能改名**。所以顺序是
+/// 改名 → 落新文件 → 重启；中间任何一步失败都改回去，绝不留半成品。
+#[tauri::command]
+fn hud_update_apply(app: AppHandle, pkg: String) -> Result<serde_json::Value, String> {
+    /*
+     * 包一层日志：这条命令失败时界面上只有一行字，用户回头查 hud.log 得能看见
+     * 到底是哪一步没成。所以入口记一行、失败记一行，成功由里面的分支自己记。
+     */
+    log(&format!("更新：开始替换（pkg = {pkg}）"));
+    let r = apply_update_pkg(&app, &pkg);
+    if let Err(e) = &r {
+        log(&format!("更新失败：{e}"));
+    }
+    r
+}
+
+fn apply_update_pkg(app: &AppHandle, pkg: &str) -> Result<serde_json::Value, String> {
+    let pkg_dir = std::fs::canonicalize(pkg).map_err(|e| format!("找不到更新包：{e}"))?;
+    /*
+     * 输入校验：必须是后端解包时用的那个目录结构 —— 路径里有一段
+     * `workbuddy-hud-update`，最后一级是 `pkg`。
+     *
+     * 不拿"必须在系统 temp 下"当判据：Node 的 os.tmpdir() 与 Rust 的 temp_dir()
+     * 读的环境变量优先级不完全一致（TMP / TEMP 谁先），用户的 TMP 指到另一块盘上时
+     * 两边会对不上，结果就是"更新包不在临时目录里"这种莫名的拒绝。
+     * 目录名是我们自己定的，比临时目录的位置更可靠。
+     */
+    let named_ok = pkg_dir
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("workbuddy-hud-update"));
+    let pkg_ok = pkg_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("pkg"))
+        .unwrap_or(false);
+    if !(named_ok && pkg_ok) {
+        return Err("更新包路径不对，拒绝执行".into());
+    }
+
+    let new_exe = pkg_dir.join("app.exe");
+    let meta = std::fs::metadata(&new_exe).map_err(|e| format!("更新包里没有 app.exe：{e}"))?;
+    if meta.len() < 1024 * 1024 {
+        return Err(format!("app.exe 体积异常（{} 字节）", meta.len()));
+    }
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&new_exe).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 2];
+        f.read_exact(&mut head).map_err(|e| e.to_string())?;
+        if &head != b"MZ" {
+            return Err("app.exe 不是 Windows 程序".into());
+        }
+    }
+
+    let cur = std::env::current_exe().map_err(|e| format!("取不到当前 exe 路径：{e}"))?;
+    let dir = cur
+        .parent()
+        .ok_or("当前 exe 没有上级目录")?
+        .to_path_buf();
+    let bak = swap_exe(&cur, &new_exe)?;
+
+    /* 说明文件和卸载脚本能换就换，换不了不影响程序能用 */
+    for (src, dst) in [("readme.txt", "使用说明.txt"), ("uninstall.bat", "卸载.bat")] {
+        let s = pkg_dir.join(src);
+        if s.is_file() {
+            let _ = std::fs::copy(&s, dir.join(dst));
+        }
+    }
+
+    spawn_restart(&cur).map_err(|e| format!("新文件已就位，但重启失败（{e}）。手动打开面板即可"))?;
+    log(&format!(
+        "更新：已换上 {}，旧版留在 {}，准备重启",
+        cur.display(),
+        bak.display()
+    ));
+
+    let h = app.clone();
+    std::thread::spawn(move || {
+        /* 几百毫秒，让这次 invoke 的返回值先回到页面 */
+        std::thread::sleep(Duration::from_millis(400));
+        stop_backend(&h);
+        h.exit(0);
+    });
+
+    Ok(serde_json::json!({
+        "exe": cur.display().to_string(),
+        "bak": bak.display().to_string(),
+    }))
+}
+
 #[tauri::command]
 fn hud_sheet(app: AppHandle, open: bool) {
     let Some(st) = app.try_state::<St>() else { return };
@@ -1553,5 +1777,84 @@ fn fmt_size(bytes: u64) -> String {
         format!("{} KB", bytes / 1024)
     } else {
         format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+    }
+}
+
+/* ---------------- 单元测试：换文件那段 ----------------
+ * 只测 swap_exe。它不动窗口、不要 Tauri 运行时，`cargo test` 直接跑。
+ * 这里回放的三件事，正好是用户机器上最容易出岔子的三种：
+ * 正常换、新文件读不到（回滚）、目录里还躺着上一轮的回退副本。
+ */
+#[cfg(test)]
+mod update_tests {
+    use super::swap_exe;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn workdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hud-swap-{}-{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn swaps_and_keeps_old_copy() {
+        let d = workdir("ok");
+        let cur = d.join("WorkBuddy面板.exe");
+        let new = d.join("app.exe");
+        fs::write(&cur, b"old-binary").unwrap();
+        fs::write(&new, b"new-binary!").unwrap();
+
+        let bak = swap_exe(&cur, &new).unwrap();
+
+        assert_eq!(fs::read(&cur).unwrap(), b"new-binary!");
+        assert_eq!(fs::read(&bak).unwrap(), b"old-binary");
+        assert_eq!(
+            bak.file_name().unwrap().to_string_lossy(),
+            "WorkBuddy面板.exe.old"
+        );
+        /* 新文件不搬走：它是 temp 里的解包产物，留给系统清理 */
+        assert!(new.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rolls_back_when_new_file_is_missing() {
+        let d = workdir("rollback");
+        let cur = d.join("hud.exe");
+        fs::write(&cur, b"old").unwrap();
+
+        let err = swap_exe(&cur, &d.join("nope.exe")).unwrap_err();
+
+        assert!(err.contains("已恢复原程序"), "错误文案要告诉用户程序还在：{err}");
+        assert_eq!(fs::read(&cur).unwrap(), b"old", "原程序必须原地不动");
+        assert!(!d.join("hud.exe.old").exists(), "回滚后不该留下副本");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn overwrites_previous_backup() {
+        let d = workdir("bak");
+        let cur = d.join("hud.exe");
+        let new = d.join("app.exe");
+        fs::write(&cur, b"v2").unwrap();
+        fs::write(&d.join("hud.exe.old"), b"v1").unwrap();
+        fs::write(&new, b"v3").unwrap();
+
+        let bak = swap_exe(&cur, &new).unwrap();
+
+        assert_eq!(fs::read(&cur).unwrap(), b"v3");
+        assert_eq!(fs::read(&bak).unwrap(), b"v2", "副本应是本轮换下来的，不是上上轮");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_current_exe_is_an_error() {
+        let d = workdir("gone");
+        fs::write(d.join("app.exe"), b"new").unwrap();
+        let err = swap_exe(&d.join("hud.exe"), &d.join("app.exe")).unwrap_err();
+        assert!(err.contains("改不了名"), "{err}");
+        let _ = fs::remove_dir_all(&d);
     }
 }

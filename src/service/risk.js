@@ -164,4 +164,74 @@ function classify(toolName, input, cwd) {
   };
 }
 
-module.exports = { classify, ACTION, WRITE_TOOLS, SHELL_TOOLS };
+/**
+ * 剥掉 cmd / powershell 的外壳，只留真正要执行的那一句。
+ *
+ * 为什么必须有：审计流水记下来的是完整命令行，
+ *   cmd.exe /c shutdown /s /t 0
+ *   powershell.exe -Command Remove-Item D:\x -Recurse
+ * 而关机规则要求 shutdown 出现在"命令位置"（行首或 && ; | 之后）。
+ * 不剥壳的话，"cmd.exe /c shutdown" 前面永远有个 "/c "，这条规则就永远不触发 ——
+ * 而它恰恰是最需要提醒的一条。
+ */
+const WRAPPER_RE = /^\s*"?\s*(cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)\s*"?\s+(\/c|\/k|-command|-c)\s+/i;
+
+function stripWrapper(cmd) {
+  return String(cmd || "").replace(WRAPPER_RE, "");
+}
+
+/**
+ * 判定"客户端弹框里的那一步"的风险。
+ *
+ * 与 classify() 的分工：
+ *   classify()    面板接管的 PreToolUse，拿得到工具名和完整参数
+ *   classifyAsk() 客户端自己弹的框，只有审计流水给的 kind 和目标字符串
+ *
+ * 规则表刻意复用同一份 DANGER_COMMAND / SENSITIVE_PATH —— 两条通路各自维护
+ * 一套判据，迟早会给出互相矛盾的结论（同一个操作，面板说危险、这里说没事）。
+ *
+ * @param {{kind?:string,op?:string,target?:string}} ask
+ * @returns {{level:"high"|"normal", why:string}}
+ */
+function classifyAsk(ask) {
+  const kind = ask && ask.kind;
+  const op = String((ask && ask.op) || "");
+  const target = String((ask && ask.target) || "");
+
+  /* 批量删除不给例外：审计流水只在"一次要删很多"时才发这一类 */
+  if (kind === "bulk") {
+    return { level: "high", why: "一次要删掉一批文件，删掉的通常找不回来" };
+  }
+
+  if (kind === "command") {
+    const cmd = stripWrapper(target);
+    for (const rule of DANGER_COMMAND) {
+      if (rule.re.test(cmd)) return { level: "high", why: rule.why };
+    }
+    /* 命令里直接点到密钥目录同样算：`cmd /c del %USERPROFILE%\.ssh\*` 走的就是这条 */
+    for (const rule of SENSITIVE_PATH) {
+      if (rule.re.test(cmd)) return { level: "high", why: rule.why };
+    }
+    return { level: "normal", why: "" };
+  }
+
+  if (kind === "file") {
+    /**
+     * 明确是"读"就不判危险。
+     *
+     * 实测踩到过：面板自己读 auth\workbuddy-desktop.info 换积分，会触发一次
+     * file-safety，审计里 messageKey 写着 needsApproval.read。按路径规则它落在
+     * AppData 下，于是被判成"改别的程序的配置" —— 一次纯读取被说成危险，
+     * 正是那种"看两次就再也不信"的误报。
+     */
+    if (op === "read") return { level: "normal", why: "" };
+    for (const rule of SENSITIVE_PATH) {
+      if (rule.re.test(target)) return { level: "high", why: rule.why };
+    }
+    return { level: "normal", why: "" };
+  }
+
+  return { level: "normal", why: "" };
+}
+
+module.exports = { classify, classifyAsk, ACTION, WRITE_TOOLS, SHELL_TOOLS };
